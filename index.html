@@ -263,10 +263,10 @@
     let rewardLocked = false; // one click = one reward only
     let userLeftForAd = false;
     let lastLinkIndex = -1;
-    let isSaving = false;
+    let isSavingMeta = false;
     let adsEnabled = true;
     let settingsUnsub = null;
-    let saveTimeout = null;
+    let metaSaveTimeout = null;
     let pendingResetTimeout = null;
     let linkOpenTime = 0;
     let leftAtTime = 0;
@@ -303,56 +303,51 @@
       return null;
     }
 
-    async function saveUserToFirebase() {
+    // শুধুমাত্র নাম, কান্ট্রি, টেলিগ্রাম আইডি ইত্যাদি মেটা ডেটা সেভ করে
+    // পয়েন্ট/ব্যালেন্স কখনো absolute value দিয়ে overwrite করে না
+    async function saveMetaToFirebase() {
       if (!db || !currentUserId || !userData) return;
-      if (isSaving) {
-        // Queue another save after current one finishes
+      if (isSavingMeta) {
         setTimeout(function() {
-          if (!isSaving) saveUserToFirebase();
-        }, 600);
+          if (!isSavingMeta) saveMetaToFirebase();
+        }, 700);
         return;
       }
-      isSaving = true;
+      isSavingMeta = true;
       try {
         await userDocRef().set({
-          current_points: Number(userData.current_points) || 0,
-          current_balance: Number(userData.current_balance) || 0,
-          total_points: Number(userData.total_points) || 0,
-          total_balance: Number(userData.total_balance) || 0,
-          country: userData.country || 'Global',
           first_name: userDisplayName || 'User',
           telegram_id: String(currentUserId),
           bot_name: BOT_NAME,
+          country: userData.country || 'Global',
           updated_at: firebase.firestore.FieldValue.serverTimestamp()
         }, { merge: true });
       } catch (e) {
-        console.warn('saveUserToFirebase error', e);
-        // Retry once after short delay if network fails
+        console.warn('saveMetaToFirebase error', e);
         setTimeout(function() {
-          isSaving = false;
-          saveUserToFirebase();
-        }, 1800);
+          isSavingMeta = false;
+          saveMetaToFirebase();
+        }, 2000);
         return;
       } finally {
-        isSaving = false;
+        isSavingMeta = false;
       }
     }
 
-    // Debounce Firebase writes – shorter delay for better reliability
-    function scheduleSave(force) {
+    function scheduleMetaSave(force) {
       if (force) {
-        if (saveTimeout) {
-          clearTimeout(saveTimeout);
-          saveTimeout = null;
+        if (metaSaveTimeout) {
+          clearTimeout(metaSaveTimeout);
+          metaSaveTimeout = null;
         }
-        saveUserToFirebase();
+        saveMetaToFirebase();
         return;
       }
-      if (saveTimeout) clearTimeout(saveTimeout);
-      saveTimeout = setTimeout(function () {
-        saveTimeout = null;
-        saveUserToFirebase();
-      }, 800);
+      if (metaSaveTimeout) clearTimeout(metaSaveTimeout);
+      metaSaveTimeout = setTimeout(function () {
+        metaSaveTimeout = null;
+        saveMetaToFirebase();
+      }, 900);
     }
 
     function cacheKey() {
@@ -560,7 +555,6 @@
         updateAdminToggleUI();
       }, function(err) {
         console.warn('settings listener error', err);
-        // Keep last known value; do not force true on permission error
       });
     }
 
@@ -569,7 +563,6 @@
         showToast('Firebase কানেক্ট হয়নি');
         return;
       }
-      // Re-check admin every time (String/Number safe)
       if (!isAdminUser()) {
         showToast('অ্যাডমিন অ্যাক্সেস নেই');
         return;
@@ -595,7 +588,6 @@
         showToast(newVal ? 'সব ইউজারের কাজ চালু করা হয়েছে' : 'সব ইউজারের কাজ বন্ধ করা হয়েছে');
       } catch (e) {
         console.error('toggleAdsEnabled error', e);
-        // Rollback on failure
         adsEnabled = prevVal;
         updateAdminToggleUI();
         updateUI();
@@ -665,8 +657,13 @@
 
       const cloudData = await loadUserFromFirebase();
       if (cloudData) {
+        // Cloud-এর ভ্যালুকে অগ্রাধিকার দাও (যাতে ক্যাশ পুরোনো হলেও হারিয়ে না যায়)
+        userData.current_points  = cloudData.current_points;
+        userData.current_balance = cloudData.current_balance;
+        userData.total_points    = cloudData.total_points;
+        userData.total_balance   = cloudData.total_balance;
+
         const prevCountry = userData.country;
-        userData = cloudData;
         if (
           (cloudData.country === 'Global' || !cloudData.country) &&
           prevCountry &&
@@ -674,12 +671,15 @@
           ALLOWED_COUNTRIES.includes(prevCountry)
         ) {
           userData.country = prevCountry;
+        } else if (cloudData.country) {
+          userData.country = cloudData.country;
         }
         saveCache();
         updateUI();
       }
 
-      scheduleSave(true);
+      // মেটা ডেটা সেভ (পয়েন্ট নয়)
+      scheduleMetaSave(true);
 
       adsEnabled = await loadAdsEnabled();
       listenAdsEnabled();
@@ -695,7 +695,7 @@
           if (userData.country !== newCountry) {
             userData.country = newCountry;
             saveCache();
-            scheduleSave(true);
+            scheduleMetaSave(true);
             updateUI();
             if (ALLOWED_COUNTRIES.includes(newCountry)) {
               showToast('Country: ' + newCountry + ' ✓ Watch Ad চালু');
@@ -732,12 +732,12 @@
         maybeRedetectCountry();
       });
 
-      // Flush pending save when user leaves the app
+      // অ্যাপ বন্ধ হলে মেটা সেভ ফ্লাশ
       document.addEventListener('visibilitychange', function () {
-        if (document.hidden && saveTimeout) {
-          clearTimeout(saveTimeout);
-          saveTimeout = null;
-          saveUserToFirebase();
+        if (document.hidden && metaSaveTimeout) {
+          clearTimeout(metaSaveTimeout);
+          metaSaveTimeout = null;
+          saveMetaToFirebase();
         }
       });
 
@@ -841,7 +841,6 @@
       linkOpenTime = 0;
       leftAtTime = 0;
       earlyReturnWarned = false;
-      // Keep rewardLocked true briefly so a fast re-click cannot double-credit
       if (pendingResetTimeout) {
         clearTimeout(pendingResetTimeout);
         pendingResetTimeout = null;
@@ -877,8 +876,6 @@
       const isVisible = !document.hidden && document.visibilityState === 'visible';
       if (!isVisible) return;
 
-      // No minimum time — as soon as user returns to the app, credit once
-      // Also handle clients that never fire "hidden"
       if (userLeftForAd || (linkOpenTime && (Date.now() - linkOpenTime) >= 1500)) {
         if (pendingResetTimeout) {
           clearTimeout(pendingResetTimeout);
@@ -906,7 +903,6 @@
       }
 
       if (pendingResetTimeout) clearTimeout(pendingResetTimeout);
-      // Safety timeout only (not a stay requirement)
       pendingResetTimeout = setTimeout(function () {
         if (pendingDirectReward && !rewardLocked) {
           pendingDirectReward = false;
@@ -960,42 +956,120 @@
       tryRewardOnReturn();
     }
 
+    // ===== FIXED: Atomic increment – আর absolute value দিয়ে overwrite হয় না =====
     function giveReward() {
       if (!userData) return;
       if (!adsEnabled) {
         showToast('এডমিন কাজ বন্ধ রেখেছেন। পয়েন্ট যোগ হয়নি।');
         return;
       }
-      // Local-first: each user only updates their own document
+
+      // ১. লোকাল UI তৎক্ষণাৎ আপডেট (স্মুথ ফিল)
       userData.current_points  = (userData.current_points || 0) + 1;
       userData.current_balance = (userData.current_balance || 0) + 0.08;
       saveCache();
       updateUI();
-      // Immediate + delayed save so concurrent users don't lose points
-      scheduleSave(true);
-      setTimeout(function() { scheduleSave(true); }, 1000);
-      setTimeout(function() { scheduleSave(true); }, 2500);
+
+      // ২. Firebase-এ অ্যাটমিক ইনক্রিমেন্ট (race condition মুক্ত)
+      if (db && currentUserId) {
+        userDocRef().set({
+          current_points:  firebase.firestore.FieldValue.increment(1),
+          current_balance: firebase.firestore.FieldValue.increment(0.08),
+          first_name: userDisplayName || 'User',
+          telegram_id: String(currentUserId),
+          bot_name: BOT_NAME,
+          country: userData.country || 'Global',
+          updated_at: firebase.firestore.FieldValue.serverTimestamp()
+        }, { merge: true })
+        .then(function() {
+          // সফল হলে লোকাল ক্যাশও কনফার্ম
+          saveCache();
+        })
+        .catch(function(e) {
+          console.warn('giveReward increment error', e);
+          // নেটওয়ার্ক ফেল করলে লোকাল ভ্যালু রেখে দিলাম, পরের লোডে সিঙ্ক হবে
+          showToast('পয়েন্ট সেভ হচ্ছে... নেট চেক করুন');
+        });
+      }
+
       showToast('+1 পয়েন্ট (+0.08 tk) যোগ হয়েছে!');
     }
 
-    function handleAddBalance() {
+    // ===== FIXED: Transaction দিয়ে current → total ট্রান্সফার =====
+    async function handleAddBalance() {
       if (!userData) return;
-      const curP = userData.current_points || 0;
-      const curB = userData.current_balance || 0;
+      const curP = Number(userData.current_points) || 0;
+      const curB = Number(userData.current_balance) || 0;
       if (curP <= 0 && curB <= 0) {
         showToast('কোনো Current পয়েন্ট/ব্যালেন্স নেই');
         return;
       }
-      userData.total_points    = (userData.total_points || 0) + curP;
-      userData.total_balance   = (userData.total_balance || 0) + curB;
-      userData.current_points  = 0;
-      userData.current_balance = 0;
-      saveCache();
-      updateUI();
-      scheduleSave(true);
-      showToast('Balance সফলভাবে যোগ হয়েছে!');
+
+      const btn = $('#btn-add-balance');
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<span class="icon">⏳</span> যোগ হচ্ছে...';
+      }
+
+      try {
+        if (db && currentUserId) {
+          await db.runTransaction(async function(transaction) {
+            const snap = await transaction.get(userDocRef());
+            let data = snap.exists ? snap.data() : {};
+
+            const serverCurP = Number(data.current_points) || 0;
+            const serverCurB = Number(data.current_balance) || 0;
+            const serverTotP = Number(data.total_points) || 0;
+            const serverTotB = Number(data.total_balance) || 0;
+
+            // সার্ভারের current + লোকালের current দুটোই যোগ করে নিরাপদ রাখি
+            // (যদি কনকারেন্ট রিওয়ার্ড আসে)
+            const moveP = Math.max(serverCurP, curP);
+            const moveB = Math.max(serverCurB, curB);
+
+            transaction.set(userDocRef(), {
+              total_points: serverTotP + moveP,
+              total_balance: serverTotB + moveB,
+              current_points: 0,
+              current_balance: 0,
+              first_name: userDisplayName || 'User',
+              telegram_id: String(currentUserId),
+              bot_name: BOT_NAME,
+              country: userData.country || 'Global',
+              updated_at: firebase.firestore.FieldValue.serverTimestamp()
+            }, { merge: true });
+          });
+
+          // লোকাল সিঙ্ক
+          userData.total_points    = (userData.total_points || 0) + curP;
+          userData.total_balance   = (userData.total_balance || 0) + curB;
+          userData.current_points  = 0;
+          userData.current_balance = 0;
+          saveCache();
+          updateUI();
+          showToast('Balance সফলভাবে যোগ হয়েছে!');
+        } else {
+          // Firebase না থাকলে শুধু লোকাল
+          userData.total_points    = (userData.total_points || 0) + curP;
+          userData.total_balance   = (userData.total_balance || 0) + curB;
+          userData.current_points  = 0;
+          userData.current_balance = 0;
+          saveCache();
+          updateUI();
+          showToast('Balance সফলভাবে যোগ হয়েছে! (লোকাল)');
+        }
+      } catch (err) {
+        console.error('handleAddBalance error:', err);
+        showToast('যোগ করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = '<span class="icon">□</span> Add My Balance';
+        }
+      }
     }
 
+    // ===== FIXED: Transaction দিয়ে Withdraw =====
     async function handleWithdraw() {
       if (!userData) return;
       if (!db) {
@@ -1008,37 +1082,65 @@
         showToast('সঠিক একাউন্ট নাম্বার দিন');
         return;
       }
-      const totP = userData.total_points || 0;
-      const totB = userData.total_balance || 0;
-      if (totP <= 0 && totB <= 0) {
-        showToast('উইথড্র করার মতো ব্যালেন্স নেই');
-        return;
-      }
+
       const btn = $('#btn-withdraw');
       btn.disabled = true;
       btn.textContent = 'পাঠানো হচ্ছে...';
+
       try {
+        let pointsToWithdraw = 0;
+        let amountToWithdraw = 0;
+
+        await db.runTransaction(async function(transaction) {
+          const snap = await transaction.get(userDocRef());
+          let data = snap.exists ? snap.data() : {};
+
+          pointsToWithdraw = Number(data.total_points) || 0;
+          amountToWithdraw = Number(data.total_balance) || 0;
+
+          if (pointsToWithdraw <= 0 && amountToWithdraw <= 0) {
+            throw new Error('NO_BALANCE');
+          }
+
+          // টোটাল জিরো করে দাও
+          transaction.set(userDocRef(), {
+            total_points: 0,
+            total_balance: 0,
+            first_name: userDisplayName || 'User',
+            telegram_id: String(currentUserId),
+            bot_name: BOT_NAME,
+            country: userData.country || 'Global',
+            updated_at: firebase.firestore.FieldValue.serverTimestamp()
+          }, { merge: true });
+        });
+
+        // Withdraw রিকোয়েস্ট তৈরি
         await db.collection('withdraws').add({
           bot_name: BOT_NAME,
           telegram_id: currentUserId,
           first_name: userDisplayName || 'User',
           method: method,
           account_number: account,
-          points: totP,
-          amount: totB,
+          points: pointsToWithdraw,
+          amount: amountToWithdraw,
           status: 'pending',
           created_at: firebase.firestore.FieldValue.serverTimestamp()
         });
+
+        // লোকাল আপডেট
         userData.total_points  = 0;
         userData.total_balance = 0;
         saveCache();
-        scheduleSave(true);
         updateUI();
         $('#account-number').value = '';
         showToast('Withdraw Request সফলভাবে পাঠানো হয়েছে!');
       } catch (err) {
         console.error('Withdraw error:', err);
-        showToast('Request পাঠাতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+        if (err && err.message === 'NO_BALANCE') {
+          showToast('উইথড্র করার মতো ব্যালেন্স নেই');
+        } else {
+          showToast('Request পাঠাতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+        }
       } finally {
         btn.disabled = false;
         btn.textContent = 'WITHDRAW';
