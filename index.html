@@ -724,8 +724,8 @@
       btn.disabled = true;
       btn.innerHTML = '<span class="icon">⏳</span> Loading Ad...';
 
-      // Exactly 200ms loading feel as requested
-      await new Promise(function(r){ setTimeout(r, 200); });
+      // 100ms loading – as fast as possible
+      await new Promise(function(r){ setTimeout(r, 100); });
 
       // Still locked? (safety)
       if (!isWatchingAd) return;
@@ -794,8 +794,8 @@
       if (!pendingDirectReward) return;
       if (rewardGivenForCurrentSession) return;
 
-      // Minimum time so accidental instant reward না হয়
-      if (Date.now() - linkOpenTime < 350) return;
+      // Minimum 200ms so accidental instant reward না হয়
+      if (Date.now() - linkOpenTime < 200) return;
 
       const isVisible = !document.hidden && document.visibilityState === 'visible';
       if (isVisible || userLeftForAd) {
@@ -839,7 +839,7 @@
         }
       }, 75000);
 
-      // Light polling – 450ms (much lighter than 200ms)
+      // Fast polling – 280ms (quick return detection, still light for 100+ users)
       clearReturnPoll();
       returnPollInterval = setInterval(function () {
         if (!pendingDirectReward) {
@@ -850,7 +850,7 @@
           userLeftForAd = true;
         }
         tryRewardOnReturn();
-      }, 450);
+      }, 280);
 
       // Prefer Telegram openLink
       try {
@@ -883,17 +883,17 @@
     function giveReward() {
       if (!userData) return;
       if (!adsEnabled) {
-        showToast('এডমিন কাজ বন্ধ রেখেছেন। পয়েন্ট যোগ হয়নি।');
+        // admin closed – silent
         return;
       }
 
-      // Local-first – instant UI
+      // Local-first – instant UI, no toast
       userData.current_points  = (userData.current_points || 0) + 1;
-      userData.current_balance = (userData.current_balance || 0) + 0.085;
+      userData.current_balance = (userData.current_balance || 0) + 0.08;
       saveCache();
       updateUI();
       scheduleSave(); // non-blocking debounced write
-      showToast('+1 পয়েন্ট (+0.085 tk) যোগ হয়েছে!');
+      // কোনো টোস্ট মেসেজ দেখানো হবে না – অটোমেটিক যোগ হবে
     }
 
     function handleAddBalance() {
