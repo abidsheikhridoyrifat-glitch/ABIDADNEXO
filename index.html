@@ -201,8 +201,8 @@
     const ADMIN_IDS = [8716565262];
     const BOT_NAME  = 'adnexo_earn_bot';
 
-    // Country cache: 45 minutes (VPN change still detected reasonably fast)
-    const COUNTRY_CACHE_MS = 45 * 60 * 1000;
+    // Country cache: 30 seconds (VPN on/off quickly detected)
+    const COUNTRY_CACHE_MS = 30 * 1000;
 
     const firebaseConfig = {
       apiKey: "AIzaSyDEZSP3R_kFgcF4X2qFAUZP0LVl7-chX6s",
@@ -266,6 +266,11 @@
     let returnPollInterval = null;
     let rewardGivenForCurrentSession = false; // hard guard against double reward
     let stuckCheckInterval = null;
+
+    // Country re-detection control
+    let lastCountryCheck = 0;
+    let isDetectingCountry = false;
+    let countryCheckInterval = null;
 
     const $  = s => document.querySelector(s);
     const $$ = s => document.querySelectorAll(s);
@@ -461,10 +466,11 @@
       return null;
     }
 
-    async function detectCountry() {
-      // Prefer short-lived cache first to avoid hammering APIs under load
-      const cached = getCachedCountry();
-      if (cached) return cached;
+    async function detectCountry(force = false) {
+      if (!force) {
+        const cached = getCachedCountry();
+        if (cached) return cached;
+      }
 
       const detected = await detectCountryFromAPIs();
       if (detected) {
@@ -619,36 +625,68 @@
             updateUI();
             if (ALLOWED_COUNTRIES.includes(newCountry)) {
               showToast('Country: ' + newCountry + ' ✓ Watch Ad চালু');
+            } else {
+              showToast('Country: ' + (c || 'Unknown') + ' – Watch Ad লক');
             }
           } else {
             updateUI();
           }
+        } else {
+          // Detection failed – keep previous or set Global
+          updateUI();
+        }
+      }
+
+      // ===== Improved Country Re-detection =====
+      async function forceRedetectCountry() {
+        // Small throttle to avoid hammering APIs
+        if (Date.now() - lastCountryCheck < 7000) return;
+        if (isDetectingCountry) return;
+
+        isDetectingCountry = true;
+        lastCountryCheck = Date.now();
+
+        try {
+          // Force = true → bypass short cache and hit APIs
+          const detected = await detectCountry(true);
+          applyDetectedCountry(detected);
+        } catch (e) {
+          console.warn('forceRedetectCountry error', e);
+        } finally {
+          isDetectingCountry = false;
         }
       }
 
       // Detect country in background – do not block UI
       detectCountry().then(applyDetectedCountry);
 
-      let lastCountryCheck = Date.now();
-      function maybeRedetectCountry() {
-        if (Date.now() - lastCountryCheck < 120000) return; // 2 minutes
-        lastCountryCheck = Date.now();
-        detectCountry().then(applyDetectedCountry);
-      }
-
+      // Visibility / Focus / Pageshow → re-check country quickly
       document.addEventListener('visibilitychange', function () {
         onVisibilityChange();
-        if (!document.hidden) maybeRedetectCountry();
-      });
-      window.addEventListener('focus', function () {
-        onVisibilityChange();
-        maybeRedetectCountry();
-      });
-      window.addEventListener('pageshow', function () {
-        onVisibilityChange();
-        maybeRedetectCountry();
+        if (!document.hidden) {
+          forceRedetectCountry();
+        }
       });
 
+      window.addEventListener('focus', function () {
+        onVisibilityChange();
+        forceRedetectCountry();
+      });
+
+      window.addEventListener('pageshow', function () {
+        onVisibilityChange();
+        forceRedetectCountry();
+      });
+
+      // Periodic check while app is open (every 20 seconds)
+      if (countryCheckInterval) clearInterval(countryCheckInterval);
+      countryCheckInterval = setInterval(function () {
+        if (!document.hidden) {
+          forceRedetectCountry();
+        }
+      }, 20000);
+
+      // Save data when going to background
       document.addEventListener('visibilitychange', function () {
         if (document.hidden && saveTimeout) {
           clearTimeout(saveTimeout);
