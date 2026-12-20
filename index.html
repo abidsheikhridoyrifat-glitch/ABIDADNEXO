@@ -262,8 +262,10 @@
     let saveTimeout = null;
     let pendingResetTimeout = null;
     let linkOpenTime = 0;
+    let watchStartTime = 0;            // when user clicked Watch Ad
     let returnPollInterval = null;
     let rewardGivenForCurrentSession = false; // hard guard against double reward
+    let stuckCheckInterval = null;
 
     const $  = s => document.querySelector(s);
     const $$ = s => document.querySelectorAll(s);
@@ -719,10 +721,28 @@
       pendingDirectReward = false;
       userLeftForAd = false;
       rewardGivenForCurrentSession = false;
+      watchStartTime = Date.now();
+      linkOpenTime = 0;
 
       const btn = $('#btn-watch-ad');
       btn.disabled = true;
       btn.innerHTML = '<span class="icon">⏳</span> Loading Ad...';
+
+      // Global stuck failsafe – if still locked after 12s, force reset
+      if (stuckCheckInterval) clearInterval(stuckCheckInterval);
+      stuckCheckInterval = setInterval(function() {
+        if (!isWatchingAd && !pendingDirectReward) {
+          clearInterval(stuckCheckInterval);
+          stuckCheckInterval = null;
+          return;
+        }
+        // If locked more than 12 seconds → force unlock (never stay stuck)
+        if (Date.now() - watchStartTime > 12000) {
+          clearInterval(stuckCheckInterval);
+          stuckCheckInterval = null;
+          resetWatchButton();
+        }
+      }, 2000);
 
       // 100ms loading – as fast as possible
       await new Promise(function(r){ setTimeout(r, 100); });
@@ -732,19 +752,24 @@
 
       try {
         if (typeof show_12313750 === 'function') {
+          // SDK with hard timeout – prevent infinite "Loading Ad..."
+          const sdkPromise = show_12313750();
+          const timeoutPromise = new Promise(function(_, reject) {
+            setTimeout(function(){ reject(new Error('sdk_timeout')); }, 7000);
+          });
+
           try {
-            await show_12313750();
+            await Promise.race([sdkPromise, timeoutPromise]);
             // SDK finished successfully → reward now
             finishAdAndReward();
           } catch (sdkErr) {
-            // SDK failed → open direct link fallback
+            // SDK failed or timed out → open direct link fallback
             openDirectLinkFallback();
           }
         } else {
           openDirectLinkFallback();
         }
       } catch (e) {
-        showToast('অ্যাড লোড হয়নি। আবার চেষ্টা করুন।');
         resetWatchButton();
       }
     }
@@ -762,6 +787,7 @@
       userLeftForAd = false;
       rewardGivenForCurrentSession = false;
       linkOpenTime = 0;
+      watchStartTime = 0;
 
       if (pendingResetTimeout) {
         clearTimeout(pendingResetTimeout);
@@ -769,9 +795,15 @@
       }
       clearReturnPoll();
 
+      if (stuckCheckInterval) {
+        clearInterval(stuckCheckInterval);
+        stuckCheckInterval = null;
+      }
+
       const btn = $('#btn-watch-ad');
       if (btn) {
         btn.innerHTML = '<span class="icon">▶</span> Watch Ad';
+        btn.disabled = false;
       }
       updateUI();
     }
@@ -865,19 +897,36 @@
         } catch (e2) {}
       }
 
-      showToast('অ্যাডে ক্লিক করুন। ব্যাক করলে পয়েন্ট যোগ হবে।');
+      // no toast – silent open
     }
 
     function onVisibilityChange() {
-      if (!pendingDirectReward) return;
-
       const isHidden = document.hidden || document.visibilityState === 'hidden';
+
       if (isHidden) {
-        userLeftForAd = true;
+        if (pendingDirectReward || isWatchingAd) {
+          userLeftForAd = true;
+        }
         return;
       }
-      // User returned → try reward immediately
-      tryRewardOnReturn();
+
+      // User is back / visible
+      if (pendingDirectReward) {
+        tryRewardOnReturn();
+        return;
+      }
+
+      // Failsafe: if still locked in "Loading Ad..." but user is visible
+      // and more than 2.5s passed since lock → force reset (prevent stuck)
+      if (isWatchingAd && !pendingDirectReward && linkOpenTime === 0) {
+        // linkOpenTime 0 means we never opened direct link (SDK path stuck)
+        // Give a short grace then reset
+        setTimeout(function() {
+          if (isWatchingAd && !pendingDirectReward && !rewardGivenForCurrentSession) {
+            resetWatchButton();
+          }
+        }, 2500);
+      }
     }
 
     function giveReward() {
